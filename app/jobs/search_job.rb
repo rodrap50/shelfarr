@@ -614,15 +614,34 @@ class SearchJob < ApplicationJob
       size_bytes: result.size_bytes,
       seeders: result.seeders,
       leechers: result.leechers,
-      download_url: result.download_url,
-      magnet_url: result.magnet_url,
       info_url: result.info_url,
       published_at: result.published_at,
       source: source
     )
+    if search_result.blocklisted?
+      refresh_blocklisted_indexer_link(search_result, result)
+    else
+      search_result.assign_attributes(
+        download_url: result.download_url,
+        magnet_url: result.magnet_url,
+        info_hash: result.info_hash.presence || search_result.info_hash
+      )
+    end
     search_result.status = :pending unless search_result.blocklisted? || search_result.selected?
     search_result.save!
     search_result
+  end
+
+  def refresh_blocklisted_indexer_link(search_result, result)
+    link = result.download_link.to_s
+    magnet_hash = MagnetLink.info_hash(link) if link.start_with?("magnet:")
+
+    if magnet_hash && magnet_hash == search_result.torrent_info_hash
+      search_result.assign_attributes(download_url: result.download_url, magnet_url: result.magnet_url)
+    elsif result.download_url.present? &&
+        [ result.download_url, search_result.download_link ].none? { |url| url.to_s.start_with?("magnet:") }
+      search_result.download_url = result.download_url
+    end
   end
 
   def save_anna_archive_result(request, result)
@@ -852,6 +871,7 @@ class SearchJob < ApplicationJob
 
   def strong_indexer_match?(results, request, require_complete_title: false)
     threshold = SettingsService.get(:min_match_confidence)
+    auto_select_enabled = SettingsService.get(:auto_select_enabled)
 
     Array(results).any? do |tagged_result|
       result = indexer_result_from(tagged_result)
@@ -864,6 +884,7 @@ class SearchJob < ApplicationJob
       # Generic subtitles ("A Novel") can find another book by the same
       # author. Keep those candidates, but do not let them stop later queries.
       next false if (require_complete_title || tail_result) && score.breakdown[:title] != 100
+      next false if auto_select_enabled && score.breakdown[:auto_select_allowed] == false
 
       penalized_indexer_score(tagged_result, request, raw_score: score) >= threshold
     end
@@ -963,6 +984,8 @@ class SearchJob < ApplicationJob
         results = merge_indexer_results(results, attempt_results)
       rescue IndexerClients::Base::AuthenticationError
         # Every remaining attempt would fail the same way; let the caller surface it.
+        break if retained_indexer_candidates?(merge_indexer_results(starting_results, results), request)
+
         raise
       rescue IndexerClients::Base::Error => e
         Rails.logger.warn "[SearchJob] #{IndexerClient.display_name} generic attempt failed for request ##{request.id} (attempt: #{attempt.name}, error: #{e.class})"
@@ -978,6 +1001,13 @@ class SearchJob < ApplicationJob
     raise last_error if last_error && results.empty? && Array(starting_results).empty?
 
     results
+  end
+
+  def retained_indexer_candidates?(results, request)
+    return false if results.empty?
+    return true unless SettingsService.unrestricted_indexer_search_scope?
+
+    results.any? { |tagged_result| broad_result_candidate?(tagged_result, request) }
   end
 
   def generic_indexer_attempts(request)
@@ -1025,6 +1055,8 @@ class SearchJob < ApplicationJob
 
       attempts << build_search_attempt(:author_title, [ book.author, preferred_title, language_hint ])
       normalized_search_queries(preferred_title).each do |normalized|
+        next if normalized.blank?
+
         attempts << build_search_attempt(:normalized_title, [ normalized, language_hint ])
       end
 
@@ -1161,7 +1193,7 @@ class SearchJob < ApplicationJob
     prepared = title.to_s.gsub(/\([^)]*\)|\[[^\]]*\]/, " ")
     stripped = TitleKey.new(SequenceMarker.strip(prepared)).spaced
     words = TitleKey.new(prepared).spaced
-    [ words, stripped ].compact_blank.uniq.presence || [ "" ]
+    [ words, stripped ].compact_blank.uniq
   end
 
   def numeric_title_variants(title)
