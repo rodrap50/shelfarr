@@ -26,6 +26,50 @@ class AutoSelectServiceTest < ActiveSupport::TestCase
     SettingsService.set(:ebook_preferred_formats, [])
   end
 
+  test "auto-selects an exact ebook whose author is named Dan" do
+    @book.update!(title: "Hyperion", author: "Dan Simmons")
+    result = create_search_result(
+      title: "Dan Simmons - Hyperion (epub)",
+      seeders: 20,
+      magnet_url: "magnet:?xt=urn:btih:danhyperion",
+      confidence_score: nil,
+      detected_language: nil
+    )
+    result.calculate_score!
+
+    assert_nil result.detected_language
+    assert_equal 50, result.score_breakdown["language"]
+
+    assert_enqueued_with(job: DownloadJob) do
+      selection = AutoSelectService.call(@request)
+
+      assert selection.success?, selection.reason.to_s
+      assert_equal result, selection.search_result
+    end
+  end
+
+  test "does not auto-select a release tagged Danish in brackets for an English request" do
+    @book.update!(title: "Hyperion", author: "Dan Simmons")
+    result = create_search_result(
+      title: "Dan Simmons - Hyperion [Dan] (epub)",
+      seeders: 20,
+      magnet_url: "magnet:?xt=urn:btih:danhyperiontagged",
+      confidence_score: nil,
+      detected_language: nil
+    )
+    result.calculate_score!
+
+    assert_equal "da", result.detected_language
+    assert_equal 0, result.score_breakdown["language"]
+
+    assert_no_enqueued_jobs(only: DownloadJob) do
+      selection = AutoSelectService.call(@request)
+
+      assert_not selection.success?
+      assert_equal :no_matching_results, selection.reason
+    end
+  end
+
   test "selects best downloadable result meeting seeder threshold" do
     result = create_search_result(seeders: 10, magnet_url: "magnet:?test")
 
@@ -176,6 +220,156 @@ class AutoSelectServiceTest < ActiveSupport::TestCase
 
     assert selection.success?
     assert_equal high_seeder, selection.search_result
+  end
+
+  test "does not auto-select a later result that repeats a blocklisted info hash" do
+    shared_hash = "a" * 40
+    other_hash = "b" * 40
+    blocked = create_search_result(
+      seeders: 100,
+      status: :rejected,
+      magnet_url: nil,
+      download_url: "http://indexer.example/old.torrent",
+      info_hash: shared_hash
+    )
+    blocked.blocklist!("Download not found in client")
+    duplicate = create_search_result(
+      seeders: 80,
+      magnet_url: nil,
+      download_url: "http://other.example/same.torrent",
+      info_hash: shared_hash
+    )
+    fallback = create_search_result(seeders: 5, magnet_url: "magnet:?xt=urn:btih:#{other_hash}")
+
+    selection = AutoSelectService.call(@request)
+
+    assert selection.success?
+    assert_equal fallback, selection.search_result
+    assert duplicate.reload.rejected?
+    assert_not duplicate.blocklisted?
+  end
+
+  test "does not auto-select a hash after refresh search removes the blocklisted result" do
+    shared_hash = "a" * 40
+    other_hash = "b" * 40
+    blocked = create_search_result(
+      seeders: 40,
+      status: :selected,
+      magnet_url: "magnet:?xt=urn:btih:#{shared_hash}"
+    )
+    download = @request.downloads.create!(
+      name: blocked.title,
+      search_result: blocked,
+      status: :failed,
+      external_id: shared_hash,
+      download_type: "torrent"
+    )
+    SettingsService.set(:auto_select_enabled, false)
+    @request.handle_download_failure!(download, reason: "Download not found in client")
+    SettingsService.set(:auto_select_enabled, true)
+    @request.update!(status: :not_found)
+    @request.refresh_search!
+
+    assert_nil download.reload.search_result_id
+    assert_not @request.search_results.exists?(guid: blocked.guid)
+
+    duplicate = create_search_result(seeders: 90, magnet_url: "magnet:?xt=urn:btih:#{shared_hash}")
+    fallback = create_search_result(seeders: 4, magnet_url: "magnet:?xt=urn:btih:#{other_hash}")
+
+    selection = AutoSelectService.call(@request)
+
+    assert selection.success?
+    assert_equal fallback, selection.search_result
+    assert_not duplicate.reload.selected?
+  end
+
+  test "an advertised info hash does not clear a release GUID that failed as another torrent" do
+    failed_hash = "b" * 40
+    advertised_hash = "a" * 40
+    other_hash = "c" * 40
+    @request.downloads.create!(
+      name: "Failed release",
+      status: :failed,
+      external_id: failed_hash,
+      download_type: "torrent",
+      blocklisted_info_hash: failed_hash,
+      blocklisted_release_guid: "opaque-guid"
+    )
+    same_release = create_search_result(
+      guid: "opaque-guid",
+      seeders: 90,
+      magnet_url: nil,
+      download_url: "https://indexer.example/download?id=1",
+      info_hash: advertised_hash
+    )
+    fallback = create_search_result(seeders: 4, magnet_url: "magnet:?xt=urn:btih:#{other_hash}")
+
+    selection = AutoSelectService.call(@request)
+
+    assert selection.success?
+    assert_equal fallback, selection.search_result
+    assert_not same_release.reload.selected?
+  end
+
+  test "skips a new GUID when an ambiguous magnet contains a failed torrent" do
+    failed_hash = "b" * 40
+    other_hash = "a" * 40
+    @request.downloads.create!(
+      name: "Failed release",
+      status: :failed,
+      external_id: failed_hash,
+      download_type: "torrent",
+      blocklisted_info_hash: failed_hash,
+      blocklisted_release_guid: "failed-guid"
+    )
+    duplicate = create_search_result(
+      guid: "another-indexer-guid",
+      seeders: 90,
+      magnet_url: "magnet:?xt=urn:btih:#{failed_hash}&dn=Book#xt=urn:btih:#{other_hash}"
+    )
+    fallback = create_search_result(seeders: 4, magnet_url: "magnet:?xt=urn:btih:#{other_hash}")
+
+    selection = AutoSelectService.call(@request)
+
+    assert selection.success?
+    assert_equal fallback, selection.search_result
+    assert_not duplicate.reload.selected?
+  end
+
+  test "a magnet exact topic for another torrent lets a previously failed GUID auto-select" do
+    failed_hash = "b" * 40
+    @request.downloads.create!(
+      name: "Failed release",
+      status: :failed,
+      external_id: failed_hash,
+      download_type: "torrent",
+      blocklisted_info_hash: failed_hash,
+      blocklisted_release_guid: "opaque-guid"
+    )
+    replacement = create_search_result(guid: "opaque-guid", seeders: 90, magnet_url: "magnet:?xt=urn:btih:#{"a" * 40}")
+    create_search_result(seeders: 4, magnet_url: "magnet:?xt=urn:btih:#{"c" * 40}")
+
+    selection = AutoSelectService.call(@request)
+
+    assert selection.success?
+    assert_equal replacement, selection.search_result
+  end
+
+  test "still auto-selects a torrent whose download was cancelled rather than blocklisted" do
+    shared_hash = "e" * 40
+    cancelled = create_search_result(seeders: 15, magnet_url: "magnet:?xt=urn:btih:#{shared_hash}")
+    @request.downloads.create!(
+      name: cancelled.title,
+      search_result: cancelled,
+      status: :failed,
+      external_id: shared_hash,
+      download_type: "torrent"
+    )
+
+    selection = AutoSelectService.call(@request)
+
+    assert selection.success?
+    assert_equal cancelled, selection.search_result
   end
 
   test "skips blocklisted best candidate and selects next eligible result" do
@@ -592,6 +786,86 @@ class AutoSelectServiceTest < ActiveSupport::TestCase
       assert selection.success?, selection.reason.to_s
       assert_equal result, selection.search_result
     end
+  end
+
+  test "does not auto-select a derivative that extends the requested title" do
+    SettingsService.set(:auto_select_confidence_threshold, 90)
+    SettingsService.set(:auto_select_min_seeders, 1)
+    SettingsService.set(:ebook_approved_formats, [])
+    SettingsService.set(:ebook_rejected_formats, [])
+    SettingsService.set(:ebook_preferred_formats, [ "epub" ])
+    @book.update!(title: "Pride and Prejudice", author: "Jane Austen", book_type: :ebook)
+
+    releases = [
+      [ "Jane Austen - Pride and Prejudice (epub)", 1_200_000 ],
+      [ "Jane.Austen.Pride.and.Prejudice.2000.RETAiL.EPUB.eBook-NODE", 2_000_000 ],
+      [ "Seth Grahame-Smith - [Pride and Prejudice and Zombies 01] - Pride and Prejudice and Zombies and Jane Austen (retail) (epub)", 900_000 ],
+      [ "Jane.Austen.&.Pamela.Jane.&.Deborah.Guyol-Pride.and.Prejudice.and.Kitties.(epub)", 850_000 ],
+      [ "Jane Austens Pride and Prejudice Sequel Bundle (Linda Berdoll - Mr Darcy Takes a Wife) (epub)", 3_000_000 ],
+      [ "Jane.Austen.-.The.Annotated.Pride.and.Prejudice.-.David.M.Shapard.(epub)", 1_500_000 ],
+      [ "Jane.Austen.-.Pride.and.Prejudice.-.Laura.Wood.(retail).(epub)", 1_100_000 ],
+      [ "Rose Fairbanks - [Jane Austen Reimaginings 09] - The Secrets of Pemberley - A Pride and Prejudice Variation (epub)", 338.kilobytes ],
+      [ "Summary of Pride and Prejudice (epub)", 400_000 ],
+      [ "Workbook for Pride and Prejudice - Jane Austen (epub)", 750_000 ]
+    ]
+    results = releases.map do |title, size_bytes|
+      result = create_search_result(
+        title: title,
+        size_bytes: size_bytes,
+        seeders: nil,
+        magnet_url: nil,
+        download_url: "http://example.com/#{SecureRandom.hex(4)}.nzb",
+        confidence_score: nil,
+        detected_language: nil
+      )
+      result.calculate_score!
+      result
+    end
+    novel = results[0]
+    scene = results[1]
+    fanfic = results[7]
+    derivatives = results.drop(2)
+
+    assert_equal 100, novel.confidence_score, novel.score_breakdown.inspect
+    assert_equal 100, fanfic.confidence_score, fanfic.score_breakdown.inspect
+    assert_operator fanfic.size_bytes, :<, novel.size_bytes
+
+    assert_enqueued_with(job: DownloadJob) do
+      selection = AutoSelectService.call(@request)
+
+      assert selection.success?, selection.reason.to_s
+      assert_equal novel, selection.search_result
+    end
+
+    assert novel.reload.selected?
+    assert_not scene.reload.selected?
+    assert_equal true, scene.score_breakdown["auto_select_allowed"]
+    derivatives.each do |result|
+      assert @request.search_results.exists?(id: result.id), result.title
+      assert_not result.reload.selected?, result.title
+      assert_equal false, result.score_breakdown["auto_select_allowed"], result.title
+    end
+  end
+
+  test "rejects pre-upgrade persisted derivative search results at auto-select time" do
+    SettingsService.set(:auto_select_confidence_threshold, 90)
+    SettingsService.set(:auto_select_min_seeders, 1)
+    @book.update!(title: "Pride and Prejudice", author: "Jane Austen", book_type: :ebook)
+
+    stale_derivative = create_search_result(
+      title: "Rose Fairbanks - [Jane Austen Reimaginings 09] - The Secrets of Pemberley - A Pride and Prejudice Variation (epub)",
+      size_bytes: 338.kilobytes,
+      seeders: 20,
+      confidence_score: 100,
+      detected_language: "en",
+      score_breakdown: { "title" => 100, "author" => 100, "auto_select_allowed" => true }
+    )
+
+    selection = AutoSelectService.call(@request)
+
+    assert_not selection.success?
+    assert_equal :no_matching_results, selection.reason
+    assert_not stale_derivative.reload.selected?
   end
 
   test "selection result error reason works" do
